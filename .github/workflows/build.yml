@@ -24,6 +24,19 @@ jobs:
       - name: Build plugins
         run: |
           gradle make makePluginsJson --no-daemon
+          mkdir -p build
+          cp */build/*.cs3 build/ 2>/dev/null || true
+
+      - name: Publish to builds branch
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: builds
+          publish_dir: build
+          keep_files: false
+          enable_jekyll: false
+          commit_message: "chore: update built plugins"
+          full_commit_message: "chore: update built Animevietsub.cs3 and plugins.json"
 
       - name: Upload built CS3 artifact
         uses: actions/upload-artifact@v4

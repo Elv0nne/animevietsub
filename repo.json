@@ -3,6 +3,6 @@
     "description": "CloudStream 3 extensions targeting Elv0nne/cloudstream",
     "manifestVersion": 1,
     "pluginLists": [
-        "https://raw.githubusercontent.com/Elv0nne/cloudstream-extensions/builds/plugins.json"
+        "https://raw.githubusercontent.com/Elv0nne/animevietsub/builds/plugins.json"
     ]
 }
