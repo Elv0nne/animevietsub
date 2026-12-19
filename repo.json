@@ -1,0 +1,8 @@
+{
+    "name": "Elvonne",
+    "description": "AnimeVietsub",
+    "manifestVersion": 1,
+    "pluginLists": [
+        "https://raw.githubusercontent.com/Elv0nne/animevietsub/refs/heads/builds/plugins.json"
+    ]
+}
