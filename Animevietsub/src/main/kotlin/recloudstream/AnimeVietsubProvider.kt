@@ -35,6 +35,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.Headers
 import okhttp3.Interceptor
 import okhttp3.MediaType
@@ -55,6 +57,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import recloudstream.migration.ProviderDomainMigration
 import recloudstream.migration.normalizeSiteUrl
+import java.io.IOException
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -121,13 +124,28 @@ class AnimeVietsubProvider : MainAPI() {
         private const val AVS_TS_SYNC = 71
         private const val AVS_TS_PACKET = 188
         private const val AVS_TS_SYNC_CHAIN = 8
-        private const val AVS_PROBE_BYTES = 65536L
         private const val AVS_MAX_PREFIX = 4096
+        // Exact worst-case bytes needed to verify an 8-packet sync chain up to AVS_MAX_PREFIX:
+        // 4096 + (8 - 1) * 188 + 1 = 5413 bytes (~12x smaller than the old 65536-byte clone!).
+        private const val AVS_FAST_PROBE_BYTES = (AVS_MAX_PREFIX + (AVS_TS_SYNC_CHAIN - 1) * AVS_TS_PACKET + 1).toLong()
 
-        private val decryptedPlaylists = ConcurrentHashMap<String, String>()
-        private val segKeyCache = ConcurrentHashMap<String, ByteArray>()
+        private val segmentRegex = Regex("""^https?://[^/]*googleusercontent\.com/""", RegexOption.IGNORE_CASE)
+        private val midRangeRegex = Regex("""^\s*bytes\s*=\s*0\s*-""")
+        private val videoHashRegex = Regex("""/player/([0-9a-f]+)""")
+        private val baseUrlRegex = Regex("""^(https?://[^/]+)""")
+        private val uriAttrRegex = Regex("""URI="([^"]+)"""")
+
+        @Volatile private var lastAvsPrefix: Int = -1
+
+        private val decryptedPlaylists = object : LinkedHashMap<String, String>(24, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 16
+        }
+        private val segKeyCache = object : LinkedHashMap<String, ByteArray>(160, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 128
+        }
         private val segKeyContext = ConcurrentHashMap<String, Pair<String, String>>()
         private val segKeyFailedAt = ConcurrentHashMap<String, Long>()
+        private val playlistLocks = ConcurrentHashMap<String, Mutex>()
         private val segKeyIdRegex = Regex("""/seg-key/([A-Za-z0-9_-]{32,44})(?:[?#]|$)""")
         private val secureRandom = SecureRandom()
 
@@ -137,20 +155,22 @@ class AnimeVietsubProvider : MainAPI() {
             val playerUrl: String
         )
 
-        private fun putDecryptedPlaylist(key: String, value: String) {
-            decryptedPlaylists[key] = value
-            if (decryptedPlaylists.size > AVS_TS_SYNC_CHAIN) {
-                val drop = decryptedPlaylists.size - AVS_TS_SYNC_CHAIN
-                decryptedPlaylists.keys.take(drop).forEach { decryptedPlaylists.remove(it) }
-            }
+        private fun getDecryptedPlaylist(url: String): String? = synchronized(decryptedPlaylists) {
+            decryptedPlaylists[url]?.let { return@synchronized it }
+            val prefix = url.substringBefore("?")
+            decryptedPlaylists.entries.firstOrNull { it.key.substringBefore("?") == prefix }?.value
         }
 
-        private fun putSegKey(keyUrl: String, bytes: ByteArray) {
+        private fun putDecryptedPlaylist(key: String, value: String) = synchronized(decryptedPlaylists) {
+            decryptedPlaylists[key] = value
+        }
+
+        private fun getSegKey(keyUrl: String): ByteArray? = synchronized(segKeyCache) { segKeyCache[keyUrl] }
+
+        private fun containsSegKey(keyUrl: String): Boolean = synchronized(segKeyCache) { segKeyCache.containsKey(keyUrl) }
+
+        private fun putSegKey(keyUrl: String, bytes: ByteArray) = synchronized(segKeyCache) {
             segKeyCache[keyUrl] = bytes
-            if (segKeyCache.size > 128) {
-                val drop = segKeyCache.size - 128
-                segKeyCache.keys.take(drop).forEach { segKeyCache.remove(it) }
-            }
         }
 
         private fun mergeCookies(existing: String, newCookies: List<String>): String {
@@ -547,7 +567,7 @@ class AnimeVietsubProvider : MainAPI() {
 
     private suspend fun fetchPlayerCredsNative(playerUrl: String, referer: String): PlayerCredsEntry? {
         val response = runCatching {
-            app.get(playerUrl, headers = nativePlayerHeaders(referer), timeout = 15_000L)
+            app.get(playerUrl, headers = nativePlayerHeaders(referer), timeout = 10L)
         }.getOrNull() ?: return null
 
         if (response.code != 200) {
@@ -583,6 +603,7 @@ class AnimeVietsubProvider : MainAPI() {
             .header("Referer", playerUrl)
             .header("Sec-Fetch-Dest", "empty")
             .header("Sec-Fetch-Mode", "cors")
+            .header("Accept-Encoding", "identity")
             .header("Sec-Fetch-Site", "same-origin")
 
         var nonce: String? = null
@@ -624,10 +645,10 @@ class AnimeVietsubProvider : MainAPI() {
     }
 
     private suspend fun prefetchSegKeys(decryptedM3u8: String, playerUrl: String, kw: String) {
-        val wanted = Regex("""URI="([^"]+)"""")
+        val wanted = uriAttrRegex
             .findAll(decryptedM3u8)
             .map { it.groupValues[1] }
-            .filter { it.contains("/seg-key/") && !segKeyCache.containsKey(it) }
+            .filter { it.contains("/seg-key/") && !containsSegKey(it) }
             .distinct()
             .toList()
         if (wanted.isEmpty()) return
@@ -645,7 +666,7 @@ class AnimeVietsubProvider : MainAPI() {
     }
 
     private suspend fun decryptGoogleApisCdn(playerUrl: String, siteReferer: String): PlaylistResult? {
-        val vh = Regex("""/player/([0-9a-f]+)""").find(playerUrl)?.groupValues?.getOrNull(1)
+        val vh = videoHashRegex.find(playerUrl)?.groupValues?.getOrNull(1)
         if (vh != null) {
             val cached = playlistCache[vh]
             if (cached != null && cached.second > System.currentTimeMillis()) {
@@ -654,13 +675,24 @@ class AnimeVietsubProvider : MainAPI() {
             } else if (cached != null) {
                 playlistCache.remove(vh)
             }
+            val mutex = playlistLocks[vh] ?: Mutex().let { playlistLocks.putIfAbsent(vh, it) ?: it }
+            return try {
+                mutex.withLock {
+                    val cachedLocked = playlistCache[vh]
+                    if (cachedLocked != null && cachedLocked.second > System.currentTimeMillis()) {
+                        return@withLock PlaylistResult(cachedLocked.first.url, cachedLocked.first.text, playerUrl)
+                    }
+                    val res = decryptGoogleApisCdnUncached(playerUrl, siteReferer)
+                    if (res != null) {
+                        playlistCache[vh] = CachedPlaylist(res.url, res.text) to (System.currentTimeMillis() + AVS_PLAYLIST_TTL)
+                    }
+                    res
+                }
+            } finally {
+                playlistLocks.remove(vh, mutex)
+            }
         }
-
-        val res = decryptGoogleApisCdnUncached(playerUrl, siteReferer)
-        if (res != null && vh != null) {
-            playlistCache[vh] = CachedPlaylist(res.url, res.text) to (System.currentTimeMillis() + AVS_PLAYLIST_TTL)
-        }
-        return res
+        return decryptGoogleApisCdnUncached(playerUrl, siteReferer)
     }
 
     private fun buildPlaylistUrl(
@@ -674,8 +706,8 @@ class AnimeVietsubProvider : MainAPI() {
     }
 
     private suspend fun decryptGoogleApisCdnUncached(playerUrl: String, siteReferer: String): PlaylistResult? {
-        val videoHash = Regex("""/player/([0-9a-f]+)""").find(playerUrl)?.groupValues?.getOrNull(1) ?: return null
-        val baseUrl = Regex("""^(https?://[^/]+)""").find(playerUrl)?.groupValues?.getOrNull(1) ?: return null
+        val videoHash = videoHashRegex.find(playerUrl)?.groupValues?.getOrNull(1) ?: return null
+        val baseUrl = baseUrlRegex.find(playerUrl)?.groupValues?.getOrNull(1) ?: return null
         val host = runCatching { URL(playerUrl).host.lowercase(Locale.ROOT) }.getOrNull() ?: return null
 
         val fcParam = URLEncoder.encode(
@@ -960,17 +992,13 @@ class AnimeVietsubProvider : MainAPI() {
     }
 
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
-        val segmentRegex = Regex("""^https?://[^/]*googleusercontent\.com/""", RegexOption.IGNORE_CASE)
         return Interceptor { chain ->
             val request = chain.request()
             val url = request.url.toString()
             val host = request.url.host.lowercase(Locale.ROOT)
 
             if (host.endsWith("googleapiscdn.com") && request.url.encodedPath.startsWith("/playlist/")) {
-                var body = decryptedPlaylists[url]
-                    ?: decryptedPlaylists.entries.firstOrNull {
-                        it.key.substringBefore("?") == url.substringBefore("?")
-                    }?.value
+                var body = getDecryptedPlaylist(url)
 
                 if (body == null) {
                     body = runCatching {
@@ -999,7 +1027,7 @@ class AnimeVietsubProvider : MainAPI() {
             if ((host == "googleapiscdn.com" || host.endsWith(".googleapiscdn.com")) &&
                 request.url.encodedPath.startsWith("/seg-key/")
             ) {
-                segKeyCache[url]?.let { return@Interceptor syntheticBytes(request, it) }
+                getSegKey(url)?.let { return@Interceptor syntheticBytes(request, it) }
 
                 val failedAt = segKeyFailedAt[url] ?: 0L
                 if (System.currentTimeMillis() - failedAt < 30_000L) {
@@ -1022,14 +1050,28 @@ class AnimeVietsubProvider : MainAPI() {
             }
 
             val range = request.header("Range")
-            val midRange = range != null && !Regex("""^\s*bytes\s*=\s*0\s*-""").containsMatchIn(range)
+            val midRange = range != null && !midRangeRegex.containsMatchIn(range)
             if (midRange) return@Interceptor chain.proceed(request)
 
             val cleanRequest = request.newBuilder()
                 .removeHeader("Range")
                 .removeHeader("If-Range")
+                .header("Accept-Encoding", "identity")
                 .build()
-            val response = chain.proceed(cleanRequest)
+            var response = chain.proceed(cleanRequest)
+            // Fast single retry on transient CDN edge blips (429/502/503/504).
+            if ((response.code == 429 || response.code == 502 || response.code == 503 || response.code == 504) &&
+                cleanRequest.method.equals("GET", ignoreCase = true)
+            ) {
+                response.close()
+                try {
+                    Thread.sleep(120L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("Interrupted during AVS segment retry")
+                }
+                response = chain.proceed(cleanRequest)
+            }
             val respBody = response.body ?: return@Interceptor response
 
             try {
@@ -1079,32 +1121,61 @@ class AnimeVietsubProvider : MainAPI() {
 
     private fun findAvsPngPrefixLength(body: ResponseBody): Long {
         val source = body.source()
-        source.request(AVS_PROBE_BYTES)
-        val head = source.buffer.clone().readByteArray()
-        if (head.size < 4 ||
-            head[0] != (-119).toByte() ||
-            head[1] != 80.toByte() ||
-            head[2] != 78.toByte() ||
-            head[3] != AVS_TS_SYNC.toByte()
-        ) {
-            return 0L
-        }
-        var i = 0
-        while (i < head.size && i <= AVS_MAX_PREFIX) {
-            if (head[i] == AVS_TS_SYNC.toByte()) {
-                var ok = true
-                for (k in 1 until AVS_TS_SYNC_CHAIN) {
-                    val idx = k * AVS_TS_PACKET + i
-                    if (idx >= head.size || head[idx] != AVS_TS_SYNC.toByte()) {
-                        ok = false
-                        break
+        val peeked = source.peek()
+        try {
+            if (!peeked.request(4L)) return 0L
+            val pBuf = peeked.buffer
+            // Not a PNG-wrapped segment -> return immediately after checking just 4 bytes!
+            if (pBuf[0L] != (-119).toByte() ||
+                pBuf[1L] != 80.toByte() ||
+                pBuf[2L] != 78.toByte() ||
+                pBuf[3L] != AVS_TS_SYNC.toByte()
+            ) {
+                return 0L
+            }
+
+            // O(1) fast-path: verify the last known prefix length first (zero ByteArray allocation).
+            val cached = lastAvsPrefix
+            if (cached in 1..AVS_MAX_PREFIX) {
+                val needed = (cached + (AVS_TS_SYNC_CHAIN - 1) * AVS_TS_PACKET + 1).toLong()
+                if (peeked.request(needed)) {
+                    var ok = true
+                    for (k in 0 until AVS_TS_SYNC_CHAIN) {
+                        if (pBuf[(k * AVS_TS_PACKET + cached).toLong()] != AVS_TS_SYNC.toByte()) {
+                            ok = false
+                            break
+                        }
+                    }
+                    if (ok) return cached.toLong()
+                }
+            }
+
+            // Fallback scan: probe only AVS_FAST_PROBE_BYTES (5,413B vs old 65,536B!).
+            peeked.request(AVS_FAST_PROBE_BYTES)
+            val scanLen = minOf(pBuf.size, AVS_FAST_PROBE_BYTES).toInt()
+            val head = pBuf.readByteArray(scanLen.toLong())
+            var i = 0
+            while (i < head.size && i <= AVS_MAX_PREFIX) {
+                if (head[i] == AVS_TS_SYNC.toByte()) {
+                    var ok = true
+                    for (k in 1 until AVS_TS_SYNC_CHAIN) {
+                        val idx = k * AVS_TS_PACKET + i
+                        if (idx >= head.size || head[idx] != AVS_TS_SYNC.toByte()) {
+                            ok = false
+                            break
+                        }
+                    }
+                    if (ok) {
+                        lastAvsPrefix = i
+                        return i.toLong()
                     }
                 }
-                if (ok) return i.toLong()
+                i++
             }
-            i++
+            return 0L
+        } finally {
+            peeked.close()
         }
-        return 0L
     }
 
     override suspend fun loadLinks(
