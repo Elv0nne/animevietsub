@@ -1,0 +1,8 @@
+{
+    "name": "Elv0nne AnimeVietsub Extensions",
+    "description": "CloudStream 3 extensions targeting Elv0nne/cloudstream",
+    "manifestVersion": 1,
+    "pluginLists": [
+        "https://raw.githubusercontent.com/Elv0nne/cloudstream-extensions/builds/plugins.json"
+    ]
+}
