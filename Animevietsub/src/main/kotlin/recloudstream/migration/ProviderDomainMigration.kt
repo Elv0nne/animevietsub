@@ -62,7 +62,7 @@ object ProviderDomainMigration {
                 migPrefs.getString(KEY_HOST, null)?.let { knownHosts.add(it) }
 
                 if (knownHosts.isEmpty()) {
-                    val allPrefs = DataStore.getSharedPrefs(ctx).all
+                    val allPrefs = with(DataStore) { ctx.getSharedPrefs() }.all
                     for ((_, v) in allPrefs) {
                         val raw = v as? String ?: continue
                         if (!raw.startsWith("{")) continue
@@ -76,7 +76,7 @@ object ProviderDomainMigration {
                 }
 
                 if (knownHosts.isNotEmpty()) {
-                    val prefs = DataStore.getSharedPrefs(ctx)
+                    val prefs = with(DataStore) { ctx.getSharedPrefs() }
                     val all = prefs.all
                     val edit = prefs.edit()
                     migrateSnapshot(all, edit, api, origin, host, knownHosts, migPrefs)?.invoke()
@@ -90,7 +90,7 @@ object ProviderDomainMigration {
             }
 
             runCatching {
-                val prefs = DataStore.getSharedPrefs(ctx)
+                val prefs = with(DataStore) { ctx.getSharedPrefs() }
                 healOrphanedShows(api, origin, prefs.all, prefs, migPrefs)
             }
         } catch (_: Throwable) {
@@ -110,7 +110,7 @@ object ProviderDomainMigration {
             val guardKey = "${api.name}|$newId"
             if (repairedShows.contains(guardKey)) return
 
-            val prefs = DataStore.getSharedPrefs(ctx)
+            val prefs = with(DataStore) { ctx.getSharedPrefs() }
             val snapshot = prefs.all
             val migPrefs = ctx.getSharedPreferences("${api.name}_migrated_prefs", 0)
             val candidates = linkedSetOf<Int>()

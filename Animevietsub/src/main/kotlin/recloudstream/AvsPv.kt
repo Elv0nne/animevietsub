@@ -776,11 +776,13 @@ object AvsPv {
                     } else {
                         k.text.toLong()
                     }
-                    { Val.Num(v) }
+                    val fn: (HashMap<String, Val>) -> Val = { Val.Num(v) }
+                    fn
                 }
                 Tk.STR -> {
                     val v = unquote(k.text)
-                    { Val.Str(v) }
+                    val fn: (HashMap<String, Val>) -> Val = { Val.Str(v) }
+                    fn
                 }
                 Tk.ID -> {
                     if (isOp("(")) {
