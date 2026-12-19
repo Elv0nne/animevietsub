@@ -13,7 +13,7 @@ buildscript {
     dependencies {
         classpath("com.android.tools.build:gradle:8.7.3")
         classpath("com.github.recloudstream:gradle:master-SNAPSHOT")
-        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.0")
+        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0")
     }
 }
 
@@ -70,16 +70,15 @@ subprojects {
     }
 
     dependencies {
-        val apk by configurations
-        val implementation by configurations
+        val cloudstream = configurations.getByName("cloudstream")
+        val implementation = configurations.getByName("implementation")
 
-        // Stub CloudStream3 API — mặc định dùng Elv0nne/cloudstream trên JitPack/GitHub.
-        // Nếu build cục bộ kèm cloudstream3.jar từ repo Elv0nne/cloudstream, Gradle sẽ ưu tiên jar cục bộ.
+        // Thư viện CloudStream3 — ưu tiên libs/cloudstream3.jar từ repo Elv0nne/cloudstream nếu có
         val localJar = rootProject.file("libs/cloudstream3.jar")
         if (localJar.exists()) {
-            apk(files(localJar))
+            cloudstream(files(localJar))
         } else {
-            apk("com.lagradost:cloudstream3:pre-release")
+            cloudstream("com.lagradost:cloudstream3:pre-release")
         }
 
         implementation(kotlin("stdlib"))
@@ -92,6 +91,6 @@ subprojects {
     }
 }
 
-task<Delete>("clean") {
+tasks.register<Delete>("clean") {
     delete(rootProject.layout.buildDirectory)
 }
