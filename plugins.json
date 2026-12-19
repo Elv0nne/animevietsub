@@ -1,0 +1,24 @@
+[
+    {
+        "iconUrl": "https://animevietsub.tube/favicon.ico",
+        "fileHash": "sha256-36d02e98e89033ea4c609626047a69e6e2919b0bb5f401610daeec75e7ba25f5",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Elv0nne/animevietsub",
+        "fileSize": 129814,
+        "status": 1,
+        "language": "vi",
+        "authors": [
+            "Elv0nne"
+        ],
+        "tvTypes": [
+            "Anime",
+            "Cartoon",
+            "Movie"
+        ],
+        "version": 70,
+        "internalName": "Animevietsub",
+        "description": "AnimeVietsub - Xem anime vietsub ch\u1ea5t l\u01b0\u1ee3ng cao (reconstructed for Elv0nne/cloudstream)",
+        "url": "https://raw.githubusercontent.com/Elv0nne/animevietsub/builds/Animevietsub.cs3",
+        "name": "Animevietsub"
+    }
+]
